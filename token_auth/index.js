@@ -7,6 +7,7 @@ const port = 3000;
 const fs = require('fs');
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const auth0Config = require('./auth0-config');
 
 const app = express();
@@ -20,6 +21,10 @@ const AUTH0_CLIENT_ID = auth0Config.AUTH0_CLIENT_ID;
 const AUTH0_CLIENT_SECRET = auth0Config.AUTH0_CLIENT_SECRET;
 const AUTH0_AUDIENCE = auth0Config.AUTH0_AUDIENCE;
 const AUTH0_CONNECTION = auth0Config.AUTH0_CONNECTION;
+
+const ENCRYPTION_KEY = crypto.createHash('sha256').update(AUTH0_CLIENT_SECRET || 'default-secret-key').digest();
+const ALGORITHM = 'aes-256-gcm';
+const IV_LENGTH = 16; // 16 bytes for AES
 
 async function authenticateWithAuth0(username, password) {
     try {
@@ -115,6 +120,158 @@ async function refreshAuth0Token(refreshToken) {
     }
 }
 
+function encryptPayload(payload) {
+    try {
+        // Конвертуємо payload в JSON рядок
+        const payloadString = JSON.stringify(payload);
+        
+        // Генеруємо випадковий IV (Initialization Vector)
+        const iv = crypto.randomBytes(IV_LENGTH);
+        
+        // Створюємо cipher для шифрування
+        const cipher = crypto.createCipheriv(ALGORITHM, ENCRYPTION_KEY, iv);
+        
+        // Шифруємо дані
+        let encrypted = cipher.update(payloadString, 'utf8', 'base64');
+        encrypted += cipher.final('base64');
+        
+        // Отримуємо authentication tag (для GCM)
+        const authTag = cipher.getAuthTag();
+        
+        // Об'єднуємо IV, authTag та зашифровані дані
+        const result = {
+            iv: iv.toString('base64'),
+            authTag: authTag.toString('base64'),
+            encrypted: encrypted
+        };
+        
+        // Повертаємо як base64 рядок
+        return Buffer.from(JSON.stringify(result)).toString('base64');
+    } catch (error) {
+        console.error('Error encrypting payload:', error.message);
+        throw new Error('Failed to encrypt payload');
+    }
+}
+
+function decryptPayload(encryptedPayload) {
+    try {
+        // Декодуємо base64 рядок
+        const data = JSON.parse(Buffer.from(encryptedPayload, 'base64').toString('utf8'));
+        
+        // Витягуємо компоненти
+        const iv = Buffer.from(data.iv, 'base64');
+        const authTag = Buffer.from(data.authTag, 'base64');
+        const encrypted = data.encrypted;
+        
+        // Створюємо decipher для розшифрування
+        const decipher = crypto.createDecipheriv(ALGORITHM, ENCRYPTION_KEY, iv);
+        decipher.setAuthTag(authTag);
+        
+        // Розшифровуємо дані
+        let decrypted = decipher.update(encrypted, 'base64', 'utf8');
+        decrypted += decipher.final('utf8');
+        
+        // Парсимо JSON
+        return JSON.parse(decrypted);
+    } catch (error) {
+        console.error('Error decrypting payload:', error.message);
+        return null;
+    }
+}
+
+let auth0PublicKey = null;
+let publicKeyFetchTime = null;
+const PUBLIC_KEY_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 години
+
+async function getAuth0PublicKey() {
+    // Перевіряємо кеш
+    if (auth0PublicKey && publicKeyFetchTime) {
+        const now = Date.now();
+        if (now - publicKeyFetchTime < PUBLIC_KEY_CACHE_TTL) {
+            return auth0PublicKey;
+        }
+    }
+
+    try {
+        const pemUrl = `https://${AUTH0_DOMAIN}/pem`;
+        console.log(`Fetching public key from ${pemUrl}`);
+        
+        const response = await axios.get(pemUrl);
+        auth0PublicKey = response.data;
+        publicKeyFetchTime = Date.now();
+        
+        console.log('Public key fetched and cached successfully');
+        return auth0PublicKey;
+    } catch (error) {
+        console.error('Error fetching Auth0 public key:', error.response?.data || error.message);
+        throw new Error('Failed to fetch Auth0 public key');
+    }
+}
+
+function isJWTFormat(token) {
+    if (!token || typeof token !== 'string') {
+        return false;
+    }
+    
+    // JWT має формат: header.payload.signature (3 частини, розділені крапками)
+    const parts = token.split('.');
+    return parts.length === 3;
+}
+
+async function verifyJWTToken(token) {
+    try {
+        // Перевіряємо, чи токен має формат JWT
+        if (!isJWTFormat(token)) {
+            console.log('Token is not in JWT format, skipping signature verification');
+            return null;
+        }
+
+        // Отримуємо публічний ключ
+        const publicKey = await getAuth0PublicKey();
+        
+        // Декодуємо токен без перевірки для отримання header
+        const decoded = jwt.decode(token, { complete: true });
+        
+        if (!decoded || !decoded.header || !decoded.payload) {
+            console.error('Invalid JWT token format - cannot decode');
+            return null;
+        }
+
+        // Визначаємо алгоритм підпису
+        const algorithm = decoded.header.alg;
+        
+        // Auth0 зазвичай використовує RS256 для асиметричних ключів
+        // Але можуть бути і інші алгоритми
+        const allowedAlgorithms = ['RS256', 'RS384', 'RS512'];
+        
+        if (!allowedAlgorithms.includes(algorithm)) {
+            console.error(`Unsupported algorithm: ${algorithm}. Allowed: ${allowedAlgorithms.join(', ')}`);
+            return null;
+        }
+
+        // Перевіряємо підпис токена
+        const verified = jwt.verify(token, publicKey, {
+            algorithms: allowedAlgorithms,
+            audience: AUTH0_AUDIENCE || undefined,
+            issuer: `https://${AUTH0_DOMAIN}/`
+        });
+
+        console.log('JWT token signature verified successfully');
+        return verified;
+    } catch (error) {
+        if (error.name === 'TokenExpiredError') {
+            console.error('JWT token has expired');
+        } else if (error.name === 'JsonWebTokenError') {
+            console.error('JWT token verification failed:', error.message);
+        } else if (error.name === 'NotBeforeError') {
+            console.error('JWT token not active yet');
+        } else {
+            console.error('JWT verification error:', error.message);
+        }
+        return null;
+    }
+}
+
 function isTokenExpiringSoon(sessionData, thresholdSeconds = 10) {
     try {
         console.log('here');
@@ -201,6 +358,31 @@ app.use(async (req, res, next) => {
     if (authHeader && authHeader.startsWith('Bearer ')) {
         const token = authHeader.substring(7);
 
+        // Перевіряємо, чи токен має формат JWT
+        let verifiedToken = null;
+        if (isJWTFormat(token)) {
+            console.log('here');
+            // Якщо токен має формат JWT - обов'язково перевіряємо підпис
+            verifiedToken = await verifyJWTToken(token);
+            
+            if (!verifiedToken) {
+                console.error('JWT token signature verification failed');
+                return res.status(401).json({
+                    error: 'Invalid or expired token',
+                    message: 'JWT token signature verification failed'
+                });
+            }
+
+            console.log('JWT token verified, payload:', {
+                sub: verifiedToken.sub,
+                exp: verifiedToken.exp,
+                iat: verifiedToken.iat
+            });
+        } else {
+            // Якщо токен не має формату JWT (наприклад, opaque token) - пропускаємо перевірку підпису
+            console.log('Token is not JWT format, skipping signature verification (may be opaque token)');
+        }
+
         // Шукаємо session data за токеном або session ID
         let sessionData = null;
         const sessionId = req.get('X-Session-ID');
@@ -246,9 +428,25 @@ app.use(async (req, res, next) => {
             }
         }
 
+        // Зашифровуємо payload перед збереженням у сесії
+        let encryptedPayload = null;
+        if (verifiedToken) {
+            try {
+                encryptedPayload = encryptPayload(verifiedToken);
+                console.log('JWT payload encrypted successfully');
+            } catch (error) {
+                console.error('Failed to encrypt payload:', error.message);
+                return res.status(500).json({
+                    error: 'Internal server error',
+                    message: 'Failed to encrypt token payload'
+                });
+            }
+        }
+
         req.session = {
             auth0Token: token,
-            isAuth0: true
+            isAuth0: true,
+            encryptedTokenPayload: encryptedPayload // Зберігаємо зашифрований payload
         };
         return next();
     }
@@ -275,12 +473,28 @@ app.use(async (req, res, next) => {
     next();
 });
 
+function getDecryptedPayload(session) {
+    if (!session || !session.encryptedTokenPayload) {
+        return null;
+    }
+    
+    try {
+        const decrypted = decryptPayload(session.encryptedTokenPayload);
+        return decrypted;
+    } catch (error) {
+        console.error('Failed to decrypt payload from session:', error.message);
+        return null;
+    }
+}
+
 app.get('/', (req, res) => {
     if (req.session.isAuth0 && req.session.auth0Token) {
+        // Відправляємо тільки зашифрований payload, не розшифровуємо на клієнт
         return res.json({
             username: 'Auth0 User',
             logout: 'http://localhost:3000/logout',
-            auth0Token: req.session.auth0Token
+            // Відправляємо зашифрований payload замість незашифрованого токена
+            encryptedTokenPayload: req.session.encryptedTokenPayload || null
         });
     }
 
@@ -306,15 +520,48 @@ app.post('/api/login', async (req, res) => {
         const auth0Response = await authenticateWithAuth0(login, password);
 
         const sessionId = sessions.init(res);
+        
+        // Зашифровуємо payload JWT токена, якщо токен має формат JWT
+        let encryptedAccessTokenPayload = null;
+        let encryptedIdTokenPayload = null;
+        
+        if (isJWTFormat(auth0Response.access_token)) {
+            try {
+                const decodedAccessToken = jwt.decode(auth0Response.access_token, { complete: true });
+                if (decodedAccessToken && decodedAccessToken.payload) {
+                    encryptedAccessTokenPayload = encryptPayload(decodedAccessToken.payload);
+                    console.log('Access token payload encrypted successfully');
+                }
+            } catch (error) {
+                console.error('Failed to encrypt access token payload:', error.message);
+            }
+        }
+        
+        if (isJWTFormat(auth0Response.id_token)) {
+            try {
+                const decodedIdToken = jwt.decode(auth0Response.id_token, { complete: true });
+                if (decodedIdToken && decodedIdToken.payload) {
+                    encryptedIdTokenPayload = encryptPayload(decodedIdToken.payload);
+                    console.log('ID token payload encrypted successfully');
+                }
+            } catch (error) {
+                console.error('Failed to encrypt ID token payload:', error.message);
+            }
+        }
+        
         sessions.set(sessionId, {
             accessToken: auth0Response.access_token,
             refreshToken: auth0Response.refresh_token,
             idToken: auth0Response.id_token,
             isAuth0: true,
             tokenCreatedAt: Date.now(),
-            tokenExpiresIn: auth0Response.expires_in
+            tokenExpiresIn: auth0Response.expires_in,
+            encryptedAccessTokenPayload: encryptedAccessTokenPayload,
+            encryptedIdTokenPayload: encryptedIdTokenPayload
         });
 
+        // Відправляємо токени для використання клієнтом (потрібні для Authorization header)
+        // Payload зашифрований і зберігається в сесії на сервері
         res.json({
             access_token: auth0Response.access_token,
             id_token: auth0Response.id_token,
@@ -322,7 +569,10 @@ app.post('/api/login', async (req, res) => {
             token_type: auth0Response.token_type,
             expires_in: auth0Response.expires_in,
             scope: auth0Response.scope,
-            session_id: sessionId
+            session_id: sessionId,
+            // Додатково відправляємо зашифровані payload (опціонально)
+            encryptedAccessTokenPayload: encryptedAccessTokenPayload,
+            encryptedIdTokenPayload: encryptedIdTokenPayload
         });
     } catch (error) {
         console.error('Auth0 login failed:', error.message);
