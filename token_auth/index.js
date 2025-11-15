@@ -2,6 +2,7 @@ const uuid = require('uuid');
 const express = require('express');
 const onFinished = require('on-finished');
 const bodyParser = require('body-parser');
+const cookieParser = require('cookie-parser');
 const path = require('path');
 const port = 3000;
 const fs = require('fs');
@@ -10,92 +11,16 @@ const jwt = require('jsonwebtoken');
 const auth0Config = require('./auth0-config');
 
 const app = express();
+app.use(cookieParser());
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({extended: true}));
-
-const SESSION_KEY = 'Authorization';
 
 const AUTH0_DOMAIN = auth0Config.AUTH0_DOMAIN;
 const AUTH0_CLIENT_ID = auth0Config.AUTH0_CLIENT_ID;
 const AUTH0_CLIENT_SECRET = auth0Config.AUTH0_CLIENT_SECRET;
-const AUTH0_AUDIENCE = auth0Config.AUTH0_AUDIENCE;
-const AUTH0_CONNECTION = auth0Config.AUTH0_CONNECTION;
-
-async function authenticateWithAuth0(username, password) {
-    try {
-        const requestData = {
-            grant_type: 'password',
-            username: username,
-            password: password,
-            client_id: AUTH0_CLIENT_ID,
-            client_secret: AUTH0_CLIENT_SECRET,
-            connection: AUTH0_CONNECTION,
-            scope: 'openid profile email offline_access'
-        };
-
-        if (AUTH0_AUDIENCE) {
-            requestData.audience = AUTH0_AUDIENCE;
-        }
-
-        const response = await axios.post(`https://${AUTH0_DOMAIN}/oauth/token`, requestData, {
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        return response.data;
-    } catch (error) {
-        console.error('Auth0 authentication error:', error.response?.data || error.message);
-        throw error;
-    }
-}
-
-async function getManagementToken() {
-    try {
-        const response = await axios.post(`https://${AUTH0_DOMAIN}/oauth/token`, {
-            client_id: AUTH0_CLIENT_ID,
-            client_secret: AUTH0_CLIENT_SECRET,
-            audience: `https://${AUTH0_DOMAIN}/api/v2/`,
-            grant_type: 'client_credentials'
-        }, {
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-
-        return response.data.access_token;
-    } catch (error) {
-        console.error('Management token error:', error.response?.data || error.message);
-        throw error;
-    }
-}
-
-async function createAuth0User(email, password, name) {
-    try {
-        const managementToken = await getManagementToken();
-
-        const response = await axios.post(`https://${AUTH0_DOMAIN}/api/v2/users`, {
-            connection: AUTH0_CONNECTION,
-            email: email,
-            password: password,
-            name: name,
-            email_verified: false
-        }, {
-            headers: {
-                'Authorization': `Bearer ${managementToken}`,
-                'Content-Type': 'application/json'
-            }
-        });
-
-        return response.data;
-    } catch (error) {
-        console.error('Create user error:', error.response?.data || error.message);
-        throw error;
-    }
-}
+const REDIRECT_URI = auth0Config.REDIRECT_URI;
 
 async function refreshAuth0Token(refreshToken) {
-    console.log('here');
     try {
         const response = await axios.post(`https://${AUTH0_DOMAIN}/oauth/token`, {
             grant_type: 'refresh_token',
@@ -115,25 +40,20 @@ async function refreshAuth0Token(refreshToken) {
     }
 }
 
-function isTokenExpiringSoon(sessionData, thresholdSeconds = 10) {
+function isTokenExpiringSoon(sessionData, thresholdSeconds = 300) {
     try {
-        console.log('here');
         if (!sessionData || !sessionData.tokenCreatedAt || !sessionData.tokenExpiresIn) {
-            console.log('No token metadata available');
             return false;
         }
         
         const now = Date.now();
         const tokenCreatedAt = sessionData.tokenCreatedAt;
-        const tokenExpiresIn = sessionData.tokenExpiresIn * 1000; // Конвертуємо в мілісекунди
+        const tokenExpiresIn = sessionData.tokenExpiresIn * 1000;
         
         const timeElapsed = now - tokenCreatedAt;
         const timeUntilExpiry = tokenExpiresIn - timeElapsed;
-        
-        console.log(`Token expires in ${Math.floor(timeUntilExpiry / 1000)} seconds`);
 
-        // return timeUntilExpiry <= (thresholdSeconds * 1000);
-        return true;
+        return timeUntilExpiry <= (thresholdSeconds * 1000);
     } catch (error) {
         console.error('Token validation error:', error.message);
         return false;
@@ -171,7 +91,6 @@ class Session {
     init(res) {
         const sessionId = uuid.v4();
         this.set(sessionId);
-
         return sessionId;
     }
 
@@ -195,54 +114,39 @@ const sessions = new Session();
 
 app.use(async (req, res, next) => {
     let currentSession = {};
-    let sessionId = req.get(SESSION_KEY);
+    let sessionId = req.get('Authorization') || req.query.session_id || req.cookies?.session_id;
 
     const authHeader = req.get('Authorization');
     if (authHeader && authHeader.startsWith('Bearer ')) {
         const token = authHeader.substring(7);
-
-        // Шукаємо session data за токеном або session ID
-        let sessionData = null;
-        const sessionId = req.get('X-Session-ID');
+        const sessionIdFromHeader = req.get('X-Session-ID') || req.query.session_id || req.cookies?.session_id;
         
-        if (sessionId) {
-            // Якщо є session ID, використовуємо його
-            sessionData = sessions.get(sessionId);
+        let sessionData = null;
+        if (sessionIdFromHeader) {
+            sessionData = sessions.get(sessionIdFromHeader);
         } else {
-            // Fallback: шукаємо за токеном
             const sessionResult = sessions.findByToken(token);
             sessionData = sessionResult ? sessionResult.data : null;
         }
         
-        console.log('Found session data:', sessionData);
-        if (sessionData && isTokenExpiringSoon(sessionData)) {
-            console.log('Token is expiring soon, attempting refresh...');
+        if (sessionData && isTokenExpiringSoon(sessionData) && sessionData.refreshToken) {
+            try {
+                const newTokens = await refreshAuth0Token(sessionData.refreshToken);
+                sessionData.accessToken = newTokens.access_token;
+                sessionData.refreshToken = newTokens.refresh_token || sessionData.refreshToken;
+                sessionData.idToken = newTokens.id_token;
+                sessionData.tokenCreatedAt = Date.now();
+                sessionData.tokenExpiresIn = newTokens.expires_in;
 
-            if (sessionData.refreshToken) {
-                console.log('Refreshing token...');
-                try {
-                    const newTokens = await refreshAuth0Token(sessionData.refreshToken);
-                    console.log(newTokens, 'new tokenc');
-
-                    sessionData.accessToken = newTokens.access_token;
-                    sessionData.refreshToken = newTokens.refresh_token || sessionData.refreshToken;
-                    sessionData.idToken = newTokens.id_token;
-                    sessionData.tokenCreatedAt = Date.now();
-                    sessionData.tokenExpiresIn = newTokens.expires_in;
-
-                    // Оновлюємо сесію з новими токенами
-                    if (sessionId) {
-                        sessions.set(sessionId, sessionData);
-                    } else if (sessionResult) {
-                        sessions.set(sessionResult.sessionId, sessionData);
-                    }
-
-                    res.set('X-New-Token', newTokens.access_token);
-
-                    console.log('Token refreshed successfully');
-                } catch (error) {
-                    console.error('Failed to refresh token:', error.message);
+                if (sessionIdFromHeader) {
+                    sessions.set(sessionIdFromHeader, sessionData);
+                } else if (sessionResult) {
+                    sessions.set(sessionResult.sessionId, sessionData);
                 }
+
+                res.set('X-New-Token', newTokens.access_token);
+            } catch (error) {
+                console.error('Failed to refresh token:', error.message);
             }
         }
 
@@ -263,125 +167,134 @@ app.use(async (req, res, next) => {
         sessionId = sessions.init(res);
     }
 
+    if (currentSession && currentSession.accessToken) {
+        currentSession.isAuth0 = true;
+    }
+
     req.session = currentSession;
     req.sessionId = sessionId;
 
     onFinished(req, () => {
-        const currentSession = req.session;
-        const sessionId = req.sessionId;
-        sessions.set(sessionId, currentSession);
+        sessions.set(req.sessionId, req.session);
     });
 
     next();
 });
 
 app.get('/', (req, res) => {
-    if (req.session.isAuth0 && req.session.auth0Token) {
-        return res.json({
-            username: 'Auth0 User',
-            logout: 'http://localhost:3000/logout',
-            auth0Token: req.session.auth0Token
-        });
-    }
-
-    if (req.session.username) {
-        return res.json({
-            username: req.session.username,
-            logout: 'http://localhost:3000/logout'
-        });
-    }
-
     res.sendFile(path.join(__dirname + '/index.html'));
 });
 
-app.get('/logout', (req, res) => {
-    sessions.destroy(req, res);
-    res.redirect('/');
+app.get('/api/user', (req, res) => {
+    const sessionData = req.session;
+    
+    if (sessionData && sessionData.isAuth0 && sessionData.idToken) {
+        try {
+            const decoded = jwt.decode(sessionData.idToken);
+            return res.json({
+                username: decoded?.name || decoded?.email || 'Auth0 User',
+                logout: 'http://localhost:3000/logout',
+                idToken: sessionData.idToken,
+                userInfo: {
+                    sub: decoded?.sub,
+                    email: decoded?.email,
+                    name: decoded?.name,
+                    picture: decoded?.picture
+                }
+            });
+        } catch (e) {
+            console.error('Error decoding id_token:', e);
+        }
+    }
+
+    if (sessionData && sessionData.isAuth0 && sessionData.accessToken) {
+        try {
+            const decoded = jwt.decode(sessionData.accessToken);
+            return res.json({
+                username: decoded?.name || decoded?.email || 'Auth0 User',
+                logout: 'http://localhost:3000/logout',
+                accessToken: sessionData.accessToken
+            });
+        } catch (e) {
+            console.error('Error decoding access_token:', e);
+        }
+    }
+
+    res.status(401).json({ error: 'Not authenticated' });
 });
 
-app.post('/api/login', async (req, res) => {
-    const {login, password} = req.body;
+app.get('/callback', async (req, res) => {
+    const { code, error } = req.query;
+
+    if (error) {
+        console.error('Auth0 authorization error:', error);
+        return res.status(401).send(`Authorization failed: ${error}`);
+    }
+
+    if (!code) {
+        return res.status(400).send('Authorization code is missing');
+    }
 
     try {
-        const auth0Response = await authenticateWithAuth0(login, password);
+        const tokenRequestData = {
+            grant_type: 'authorization_code',
+            client_id: AUTH0_CLIENT_ID,
+            code: code,
+            redirect_uri: REDIRECT_URI
+        };
+        
+        if (AUTH0_CLIENT_SECRET && AUTH0_CLIENT_SECRET !== 'YOUR_CLIENT_SECRET_HERE') {
+            tokenRequestData.client_secret = AUTH0_CLIENT_SECRET;
+        }
+        
+        const tokenResponse = await axios.post(`https://${AUTH0_DOMAIN}/oauth/token`, tokenRequestData, {
+            headers: {
+                'Content-Type': 'application/json'
+            }
+        });
+
+        const auth0Response = tokenResponse.data;
 
         const sessionId = sessions.init(res);
         sessions.set(sessionId, {
             accessToken: auth0Response.access_token,
             refreshToken: auth0Response.refresh_token,
-            idToken: auth0Response.id_token,
+            idToken: auth0Response.id_token, // User token отриманий через Authorization Code Grant
             isAuth0: true,
             tokenCreatedAt: Date.now(),
             tokenExpiresIn: auth0Response.expires_in
         });
 
-        res.json({
-            access_token: auth0Response.access_token,
-            id_token: auth0Response.id_token,
-            refresh_token: auth0Response.refresh_token,
-            token_type: auth0Response.token_type,
-            expires_in: auth0Response.expires_in,
-            scope: auth0Response.scope,
-            session_id: sessionId
-        });
+        res.cookie('session_id', sessionId, { httpOnly: true });
+        res.redirect('/');
     } catch (error) {
-        console.error('Auth0 login failed:', error.message);
-
-        res.status(401).json({error: 'Invalid credentials'});
+        console.error('Token exchange error:', {
+            status: error.response?.status,
+            data: error.response?.data,
+            message: error.message
+        });
+        const errorMessage = error.response?.data?.error_description || error.response?.data?.error || error.message;
+        res.status(401).send(`Token exchange failed: ${errorMessage}`);
     }
 });
 
-app.post('/api/register', async (req, res) => {
-    const {email, password, name} = req.body;
-
-    if (!email || !password || !name) {
-        return res.status(400).json({error: 'Email, password, and name are required'});
-    }
-
-    try {
-        const newUser = await createAuth0User(email, password, name);
-        res.json({
-            message: 'User created successfully',
-            user: {
-                id: newUser.user_id,
-                email: newUser.email,
-                name: newUser.name
-            }
-        });
-    } catch (error) {
-        console.error('User creation failed:', error.message);
-        res.status(400).json({
-            error: 'Failed to create user',
-            details: error.response?.data?.message || error.message
-        });
-    }
+app.get('/auth/login', (req, res) => {
+    const authUrl = `https://${AUTH0_DOMAIN}/authorize?` +
+        `client_id=${encodeURIComponent(AUTH0_CLIENT_ID)}&` +
+        `redirect_uri=${encodeURIComponent(REDIRECT_URI)}&` +
+        `response_type=code&` +
+        `response_mode=query&` +
+        `scope=openid profile email`;
+    
+    res.redirect(authUrl);
 });
 
-app.post('/api/refresh-token', async (req, res) => {
-    const {refresh_token} = req.body;
-
-    if (!refresh_token) {
-        return res.status(400).json({error: 'Refresh token is required'});
-    }
-
-    try {
-        const newTokens = await refreshAuth0Token(refresh_token);
-        res.json({
-            access_token: newTokens.access_token,
-            id_token: newTokens.id_token,
-            refresh_token: newTokens.refresh_token || refresh_token,
-            token_type: newTokens.token_type,
-            expires_in: newTokens.expires_in
-        });
-    } catch (error) {
-        console.error('Token refresh failed:', error.message);
-        res.status(401).json({
-            error: 'Failed to refresh token',
-            details: error.response?.data?.message || error.message
-        });
-    }
+app.get('/logout', (req, res) => {
+    sessions.destroy(req, res);
+    res.clearCookie('session_id');
+    res.redirect('/');
 });
 
 app.listen(port, () => {
-    console.log(`Example app listening on port ${port}`)
-})
+    console.log(`Server listening on port ${port}`);
+});
